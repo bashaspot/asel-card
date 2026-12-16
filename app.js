@@ -703,6 +703,9 @@
       return;
     }
 
+    const prevCards = state.cards;
+    const hasChanged = cardsHaveChanged(prevCards, parsedCards);
+
     state.cards = parsedCards;
     state.lastSyncTime = new Date();
     saveCachedCards(parsedCards);
@@ -712,7 +715,32 @@
       showToast(`تم تحديث ${parsedCards.length} كرت بنجاح من غوغل شيتس ✅`, 'success');
     }
 
-    render();
+    // Skip rebuilding DOM if nothing in the sheet changed during background sync
+    if (hasChanged || !elements.cardsList || !elements.cardsList.querySelector('.card-item')) {
+      render();
+    }
+  }
+
+  function cardsHaveChanged(prevList, nextList) {
+    if (!Array.isArray(prevList) || !Array.isArray(nextList)) return true;
+    if (prevList.length !== nextList.length) return true;
+    for (let i = 0; i < nextList.length; i++) {
+      const a = prevList[i];
+      const b = nextList[i];
+      if (
+        a.user !== b.user ||
+        a.pass !== b.pass ||
+        a.price !== b.price ||
+        a.valid !== b.valid ||
+        a.bal !== b.bal ||
+        a.status !== b.status ||
+        a.soldDate !== b.soldDate ||
+        a.net !== b.net
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // --- Demo Cards ---
@@ -791,12 +819,54 @@
     return card.soldDate || '';
   }
 
+  function parseSaleTimestamp(dateStr) {
+    if (!dateStr || typeof dateStr !== 'string') return -1;
+    const s = dateStr.trim();
+    if (!s) return -1;
+
+    // 1. YYYY-MM-DD or YYYY/MM/DD with optional hh:mm(:ss) and AM/PM/ص/م
+    let m = s.match(/^(\d{4})[-\/](\d{1,2})[-\/](\d{1,2})(?:[T\s]+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\s*(AM|PM|ص|م)?)?/i);
+    if (m) {
+      const year = parseInt(m[1], 10);
+      const month = parseInt(m[2], 10) - 1;
+      const day = parseInt(m[3], 10);
+      let hour = m[4] ? parseInt(m[4], 10) : 0;
+      const min = m[5] ? parseInt(m[5], 10) : 0;
+      const sec = m[6] ? parseInt(m[6], 10) : 0;
+      const period = m[7] ? m[7].toUpperCase() : '';
+      if ((period === 'PM' || period === 'م') && hour < 12) hour += 12;
+      if ((period === 'AM' || period === 'ص') && hour === 12) hour = 0;
+      const ts = new Date(year, month, day, hour, min, sec).getTime();
+      return isNaN(ts) ? -1 : ts;
+    }
+
+    // 2. DD/MM/YYYY or DD-MM-YYYY with optional time and AM/PM/ص/م
+    m = s.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})(?:\s+(\d{1,2}):(\d{1,2})(?::(\d{1,2}))?\s*(AM|PM|ص|م)?)?/i);
+    if (m) {
+      const day = parseInt(m[1], 10);
+      const month = parseInt(m[2], 10) - 1;
+      const year = parseInt(m[3], 10);
+      let hour = m[4] ? parseInt(m[4], 10) : 0;
+      const min = m[5] ? parseInt(m[5], 10) : 0;
+      const sec = m[6] ? parseInt(m[6], 10) : 0;
+      const period = m[7] ? m[7].toUpperCase() : '';
+      if ((period === 'PM' || period === 'م') && hour < 12) hour += 12;
+      if ((period === 'AM' || period === 'ص') && hour === 12) hour = 0;
+      const ts = new Date(year, month, day, hour, min, sec).getTime();
+      return isNaN(ts) ? -1 : ts;
+    }
+
+    // 3. Fallback (ISO or standard Date.parse)
+    const fallbackTs = Date.parse(s);
+    return isNaN(fallbackTs) ? -1 : fallbackTs;
+  }
+
   function getFilteredCards() {
     const q = state.searchQuery.toLowerCase().trim();
     const cat = state.activeCategory;
     const filter = state.statusFilter;
 
-    return state.cards.filter(function (card) {
+    const results = state.cards.filter(function (card) {
       const effStatus = getEffectiveStatus(card);
 
       // Status filter
@@ -826,6 +896,18 @@
 
       return true;
     });
+
+    // In "Sold" tab only, sort newest sales to the top
+    if (filter === 'sold') {
+      results.sort(function (a, b) {
+        const tsA = parseSaleTimestamp(getEffectiveSoldDate(a));
+        const tsB = parseSaleTimestamp(getEffectiveSoldDate(b));
+        if (tsB === tsA) return 0;
+        return tsB - tsA;
+      });
+    }
+
+    return results;
   }
 
   // --- Rendering UI ---
@@ -955,7 +1037,7 @@
     }
 
     const visibleCards = filtered.slice(0, state.page * state.pageSize);
-    elements.cardsList.innerHTML = '';
+    const fragment = document.createDocumentFragment();
 
     const currency = state.config.currency || 'ل.س';
 
@@ -990,7 +1072,7 @@
                 <path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"></path>
                 <circle cx="12" cy="7" r="4"></circle>
               </svg>
-              اسم المستخدم (الكود)
+              اسم المستخدم
             </span>
             <div class="credential-value-row">
               <span class="credential-value mono-text">${escapeHTML(card.user)}</span>
@@ -1042,8 +1124,8 @@
               <span>بيع: <bdi dir="ltr">${escapeHTML(effectiveSoldDate)}</bdi></span>
             </span>
           ` : ''}
-          ${card.valid ? `<span class="meta-tag">⏳ ${escapeHTML(card.valid)}</span>` : ''}
-          ${card.bal ? `<span class="meta-tag">📊 ${escapeHTML(card.bal)}</span>` : ''}
+          ${card.valid ? `<span class="meta-tag">⏳ الصلاحية: ${escapeHTML(card.valid)}</span>` : ''}
+          ${card.bal ? `<span class="meta-tag">📊 الرصيد: ${escapeHTML(card.bal)}</span>` : ''}
         </div>
 
         <div class="card-actions">
@@ -1106,8 +1188,11 @@
         };
       }
 
-      elements.cardsList.appendChild(cardEl);
+      fragment.appendChild(cardEl);
     });
+
+    elements.cardsList.innerHTML = '';
+    elements.cardsList.appendChild(fragment);
 
     // Load more button visibility
     if (elements.loadMoreBtn) {
@@ -1353,7 +1438,7 @@
 
     // Field Rows
     const rows = [
-      { label: 'اسم المستخدم (الكود)', val: card.user, color: '#ffffff' },
+      { label: 'اسم المستخدم', val: card.user, color: '#ffffff' },
       { label: 'كلمة المرور', val: card.pass || 'بدون', color: '#fbbf24' }
     ];
 
@@ -1559,7 +1644,7 @@
     ctx.direction = 'rtl';
     ctx.fillStyle = '#94a3b8';
     ctx.font = `600 ${22 * scale}px Cairo, sans-serif`;
-    ctx.fillText('👤 كود المستخدم :', b1X + boxW - (25 * scale), b1Y + (50 * scale));
+    ctx.fillText('👤 اسم المستخدم :', b1X + boxW - (25 * scale), b1Y + (50 * scale));
 
     // Box 1 Value (Monospace Code)
     ctx.textAlign = 'left';
@@ -1621,14 +1706,14 @@
     ctx.textAlign = 'right';
     ctx.direction = 'rtl';
     let metaTags = [];
-    if (card.valid) metaTags.push('⏳ ' + card.valid);
-    if (card.bal) metaTags.push('📊 ' + card.bal);
+    if (card.valid) metaTags.push('⏳ الصلاحية: ' + card.valid);
+    if (card.bal) metaTags.push('📊 الرصيد: ' + card.bal);
     const metaStr = metaTags.join('   •   ');
 
     if (metaStr) {
       ctx.fillStyle = '#fbbf24';
       ctx.font = `600 ${20 * scale}px Cairo, sans-serif`;
-      ctx.fillText(metaStr, b1X + boxW - (10 * scale), footerY + (24 * scale));
+      ctx.fillText(metaStr, b1X + boxW - (10 * scale), footerY + (24 * scale), 365 * scale);
     }
 
     // Network Guarantee / Slogan
@@ -1813,7 +1898,7 @@
     ctx.direction = 'rtl';
     ctx.fillStyle = '#d4af37';
     ctx.font = `600 ${22 * scale}px Cairo, sans-serif`;
-    ctx.fillText('كود العضوية (User) :', credX + credW - (25 * scale), r1Y);
+    ctx.fillText('اسم المستخدم :', credX + credW - (25 * scale), r1Y);
 
     ctx.textAlign = 'left';
     ctx.direction = 'ltr';
@@ -1850,14 +1935,14 @@
     ctx.textAlign = 'right';
     ctx.direction = 'rtl';
     let metaItems = [];
-    if (card.valid) metaItems.push('⏳ ' + card.valid);
-    if (card.bal) metaItems.push('📊 ' + card.bal);
+    if (card.valid) metaItems.push('⏳ الصلاحية: ' + card.valid);
+    if (card.bal) metaItems.push('📊 الرصيد: ' + card.bal);
     const metaStr = metaItems.join('   •   ');
 
     if (metaStr) {
       ctx.fillStyle = '#fef08a';
       ctx.font = `600 ${18 * scale}px Cairo, sans-serif`;
-      ctx.fillText(metaStr, pad + cW - (35 * scale), fY);
+      ctx.fillText(metaStr, pad + cW - (35 * scale), fY, 390 * scale);
     }
 
     // Left: Royal Notice
@@ -2028,7 +2113,7 @@
     ctx.direction = 'rtl';
     ctx.fillStyle = '#38bdf8';
     ctx.font = `700 ${22 * scale}px Cairo, JetBrains Mono, monospace`;
-    ctx.fillText('>_ كود الدخول (User) :', b1X + boxW - (25 * scale), b1Y + (50 * scale));
+    ctx.fillText('>_ اسم المستخدم :', b1X + boxW - (25 * scale), b1Y + (50 * scale));
 
     ctx.textAlign = 'left';
     ctx.direction = 'ltr';
@@ -2072,14 +2157,14 @@
     ctx.textAlign = 'right';
     ctx.direction = 'rtl';
     let cyberMeta = [];
-    if (card.valid) cyberMeta.push('⏳ ' + card.valid);
-    if (card.bal) cyberMeta.push('📊 ' + card.bal);
+    if (card.valid) cyberMeta.push('⏳ الصلاحية: ' + card.valid);
+    if (card.bal) cyberMeta.push('📊 الرصيد: ' + card.bal);
     const cyberMetaStr = cyberMeta.join('   //   ');
 
     if (cyberMetaStr) {
       ctx.fillStyle = '#38bdf8';
       ctx.font = `bold ${18 * scale}px JetBrains Mono, Cairo, sans-serif`;
-      ctx.fillText(cyberMetaStr, pad + cW - (40 * scale), footY + (18 * scale));
+      ctx.fillText(cyberMetaStr, pad + cW - (40 * scale), footY + (18 * scale), 400 * scale);
     }
   }
 
@@ -2244,7 +2329,7 @@
     ctx.direction = 'rtl';
     ctx.fillStyle = '#a7f3d0';
     ctx.font = `600 ${22 * scale}px Cairo, sans-serif`;
-    ctx.fillText('👤 كود المستخدم (User) :', b1X + boxW - (25 * scale), b1Y + (50 * scale));
+    ctx.fillText('👤 اسم المستخدم :', b1X + boxW - (25 * scale), b1Y + (50 * scale));
 
     ctx.textAlign = 'left';
     ctx.direction = 'ltr';
@@ -2286,14 +2371,14 @@
     ctx.textAlign = 'right';
     ctx.direction = 'rtl';
     let emMeta = [];
-    if (card.valid) emMeta.push('⏳ ' + card.valid);
-    if (card.bal) emMeta.push('📊 ' + card.bal);
+    if (card.valid) emMeta.push('⏳ الصلاحية: ' + card.valid);
+    if (card.bal) emMeta.push('📊 الرصيد: ' + card.bal);
     const emMetaStr = emMeta.join('   •   ');
 
     if (emMetaStr) {
       ctx.fillStyle = '#34d399';
       ctx.font = `bold ${18 * scale}px Cairo, sans-serif`;
-      ctx.fillText(emMetaStr, pad + cW - (35 * scale), footY + (18 * scale));
+      ctx.fillText(emMetaStr, pad + cW - (35 * scale), footY + (18 * scale), 370 * scale);
     }
 
     // Slogan line
@@ -2449,7 +2534,7 @@
     ctx.direction = 'rtl';
     ctx.fillStyle = '#fca5a5';
     ctx.font = `700 ${22 * scale}px Cairo, JetBrains Mono, monospace`;
-    ctx.fillText('🎮 اسم المستخدم (User) :', b1X + boxW - (25 * scale), b1Y + (50 * scale));
+    ctx.fillText('🎮 اسم المستخدم :', b1X + boxW - (25 * scale), b1Y + (50 * scale));
 
     ctx.textAlign = 'left';
     ctx.direction = 'ltr';
@@ -2493,14 +2578,14 @@
     ctx.textAlign = 'right';
     ctx.direction = 'rtl';
     let crMeta = [];
-    if (card.valid) crMeta.push('⏳ ' + card.valid);
-    if (card.bal) crMeta.push('📊 ' + card.bal);
+    if (card.valid) crMeta.push('⏳ الصلاحية: ' + card.valid);
+    if (card.bal) crMeta.push('📊 الرصيد: ' + card.bal);
     const crMetaStr = crMeta.join('   •   ');
 
     if (crMetaStr) {
       ctx.fillStyle = '#fb923c';
       ctx.font = `bold ${18 * scale}px Cairo, sans-serif`;
-      ctx.fillText(crMetaStr, pad + cW - (35 * scale), footY + (18 * scale));
+      ctx.fillText(crMetaStr, pad + cW - (35 * scale), footY + (18 * scale), 400 * scale);
     }
 
     // Slogan line
@@ -2539,7 +2624,7 @@
 
     const netTitle = card.net || state.config.networkName || DEFAULT_NET;
     const priceText = isNaN(parseFloat(card.price)) ? card.price : `${card.price} ${state.config.currency || 'ل.س'}`;
-    const shareText = `📶 كرت شبكة ${netTitle}\n👤 اسم المستخدم: ${card.user}\n🔑 كلمة المرور: ${card.pass || 'بدون'}\n💰 الفئة: ${priceText}${card.valid ? '\n⏳ الصلاحية: ' + card.valid : ''}`;
+    const shareText = `📶 كرت شبكة ${netTitle}\n👤 اسم المستخدم: ${card.user}\n🔑 كلمة المرور: ${card.pass || 'بدون'}\n💰 السعر: ${priceText}${card.valid ? '\n⏳ الصلاحية: ' + card.valid : ''}${card.bal ? '\n📊 الرصيد: ' + card.bal : ''}`;
 
     // Try Web Share API with image file
     elements.renderCanvas.toBlob(async function (blob) {
@@ -2784,19 +2869,6 @@
         state.page++;
         render();
       });
-    }
-
-    // Dynamic Cursor Spotlight on Cards (Linear / Vercel style)
-    if (elements.cardsList) {
-      elements.cardsList.addEventListener('mousemove', function (e) {
-        const card = e.target.closest('.card-item');
-        if (!card) return;
-        const rect = card.getBoundingClientRect();
-        const x = e.clientX - rect.left;
-        const y = e.clientY - rect.top;
-        card.style.setProperty('--mouse-x', `${x}px`);
-        card.style.setProperty('--mouse-y', `${y}px`);
-      }, { passive: true });
     }
 
     // Header buttons
